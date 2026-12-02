@@ -238,6 +238,7 @@ func DoctorWithFix(domain string, autoFix bool) error {
 
 	// Tracking remediation triggers
 	needsCaddyWWWFix := false
+	needsCaddyRepair := false
 	needsMemoryScale := false
 	needsOrphanCleanup := false
 	var orphanedVersions []string
@@ -378,6 +379,28 @@ func DoctorWithFix(domain string, autoFix bool) error {
 	// 4. Caddy Web Server Runtime & Logs
 	// -------------------------------------------------------------
 	ui.SectionHeader("4. CADDY WEBSERVER CONFIG & RECENT LOGS")
+	caddyActive := server.IsCaddyActive()
+	caddyValidErr := server.ValidateCaddyfile(state)
+	if !caddyActive {
+		ui.RowBadge("Caddy Service", "✖ Inactive / Failed", ui.BrightRed)
+		needsCaddyRepair = true
+		fixableIssues = append(fixableIssues, "Caddy service is not running")
+		recommendations = append(recommendations,
+			fmt.Sprintf("Caddy Service Down: 'caddy.service' is not active. Run 'ap doctor --fix' or 'ap site doctor %s --fix' to regenerate Caddyfile and start Caddy.", targetSite.Domain))
+	} else {
+		ui.RowBadge("Caddy Service", "● Active", ui.BrightGreen)
+	}
+	if caddyValidErr != nil {
+		ui.RowBadge("Caddyfile Validation", "✖ Syntax / Config Error", ui.BrightRed)
+		ui.Row("Validation Error", caddyValidErr.Error())
+		needsCaddyRepair = true
+		fixableIssues = append(fixableIssues, "Invalid Caddyfile configuration")
+		recommendations = append(recommendations,
+			fmt.Sprintf("Caddyfile Error: %v. Run 'ap doctor --fix' or 'ap site doctor %s --fix' to regenerate Caddyfile.", caddyValidErr, targetSite.Domain))
+	} else {
+		ui.RowBadge("Caddyfile Validation", "● Valid", ui.BrightGreen)
+	}
+
 	caddyRecentLogs := checkCaddyJournal(targetSite.Domain)
 	if len(caddyRecentLogs) > 0 {
 		ui.RowBadge("Caddy Error Log Audit", fmt.Sprintf("▲ %d Recent Warning(s)/Error(s)", len(caddyRecentLogs)), ui.BrightYellow)
@@ -638,26 +661,30 @@ func DoctorWithFix(domain string, autoFix bool) error {
 	// -------------------------------------------------------------
 	// Auto-Remediation Execution (--fix flag)
 	// -------------------------------------------------------------
-	if autoFix && (needsCaddyWWWFix || needsMemoryScale || needsOrphanCleanup || needsOpcacheFix || needsPMFix || needsLockSync || len(fixableIssues) > 0) {
+	if autoFix && (needsCaddyWWWFix || needsCaddyRepair || needsMemoryScale || needsOrphanCleanup || needsOpcacheFix || needsPMFix || needsLockSync || len(fixableIssues) > 0) {
 		ui.Divider()
 		ui.Banner("STARTING AUTOMATIC REMEDIATION & HEALING")
 		ui.PrintInfo(fmt.Sprintf("Found %d auto-healable issue(s). Applying safe, non-destructive remedies...", len(fixableIssues)))
 
-		// 1. Fix Caddyfile (Adds WWW canonical redirect and prevents Cloudflare Error 525)
-		if needsCaddyWWWFix {
-			ui.PrintStep(1, "Regenerating Caddy configuration with WWW canonical redirect...")
+		// 1. Fix Caddyfile (Regenerates config, validates, and reloads/starts Caddy)
+		if needsCaddyWWWFix || needsCaddyRepair {
+			ui.PrintStep(1, "Regenerating and validating Caddy configuration...")
 			if err := server.WriteCaddyfile(state); err != nil {
 				ui.PrintWarning(fmt.Sprintf("Failed to write Caddyfile: %v", err))
+			} else if valErr := server.ValidateCaddyfile(state); valErr != nil {
+				ui.PrintWarning(fmt.Sprintf("Generated Caddyfile failed validation: %v", valErr))
 			} else {
-				ui.PrintInfo("Reloading Caddy webserver (Zero-Downtime)...")
+				ui.PrintInfo("Reloading/starting Caddy webserver...")
 				if err := server.ReloadCaddy(state); err != nil {
-					ui.PrintWarning(fmt.Sprintf("Failed to reload Caddy: %v", err))
+					ui.PrintWarning(fmt.Sprintf("Failed to reload/start Caddy: %v", err))
 				} else {
-					ui.PrintSuccess("Caddyfile updated with WWW redirect! Caddy reloaded successfully.")
-					// Re-probe TLS to verify
-					reProbe := probeLocalTLS(wwwDomain)
-					if reProbe.Success {
-						ui.PrintSuccess(fmt.Sprintf("TLS Handshake Re-Probe Passed: 'https://%s' is now fully reachable. (Cloudflare Error 525 Resolved!)", wwwDomain))
+					ui.PrintSuccess("Caddyfile validated and Caddy is running.")
+					if needsCaddyWWWFix {
+						// Re-probe TLS to verify
+						reProbe := probeLocalTLS(wwwDomain)
+						if reProbe.Success {
+							ui.PrintSuccess(fmt.Sprintf("TLS Handshake Re-Probe Passed: 'https://%s' is now fully reachable. (Cloudflare Error 525 Resolved!)", wwwDomain))
+						}
 					}
 				}
 			}
@@ -777,6 +804,47 @@ func DoctorWithFix(domain string, autoFix bool) error {
 	return nil
 }
 
+// checkAndFixGlobalCaddy verifies Caddy service health and Caddyfile validity globally.
+func checkAndFixGlobalCaddy(state *config.State, autoFix bool) {
+	ui.SectionHeader("GLOBAL CADDY WEBSERVER HEALTH")
+	caddyActive := server.IsCaddyActive()
+	caddyValidErr := server.ValidateCaddyfile(state)
+
+	if caddyActive && caddyValidErr == nil {
+		ui.RowBadge("Caddy Service", "● Active", ui.BrightGreen)
+		ui.RowBadge("Caddyfile Validation", "● Valid", ui.BrightGreen)
+		return
+	}
+
+	if !caddyActive {
+		ui.RowBadge("Caddy Service", "✖ Inactive / Failed", ui.BrightRed)
+	}
+	if caddyValidErr != nil {
+		ui.RowBadge("Caddyfile Validation", "✖ Syntax / Config Error", ui.BrightRed)
+		ui.Row("Validation Error", caddyValidErr.Error())
+	}
+
+	if !autoFix {
+		ui.PrintWarning("Caddy webserver is unhealthy. Run 'ap doctor --fix' to regenerate Caddyfile and restart Caddy.")
+		return
+	}
+
+	ui.PrintStep(1, "Regenerating and validating global Caddyfile...")
+	if err := server.WriteCaddyfile(state); err != nil {
+		ui.PrintWarning(fmt.Sprintf("Failed to write Caddyfile: %v", err))
+		return
+	}
+	if err := server.ValidateCaddyfile(state); err != nil {
+		ui.PrintWarning(fmt.Sprintf("Caddyfile validation still failed after regeneration: %v", err))
+		return
+	}
+	if err := server.ReloadCaddy(state); err != nil {
+		ui.PrintWarning(fmt.Sprintf("Failed to start/reload Caddy: %v", err))
+		return
+	}
+	ui.PrintSuccess("Global Caddyfile regenerated, validated, and Caddy service is now running.")
+}
+
 // DoctorAll runs diagnostic health checks across all sites configured in AgilePanel.
 func DoctorAll(autoFix bool) error {
 	statePath := config.GetStatePath()
@@ -785,12 +853,14 @@ func DoctorAll(autoFix bool) error {
 		return err
 	}
 
+	ui.Banner(fmt.Sprintf("AGILEPANEL SYSTEM-WIDE DOCTOR (%d Sites)", len(state.Sites)))
+	checkAndFixGlobalCaddy(state, autoFix)
+
 	if len(state.Sites) == 0 {
 		ui.PrintInfo("No websites currently configured on this server.")
 		return nil
 	}
 
-	ui.Banner(fmt.Sprintf("AGILEPANEL SYSTEM-WIDE DOCTOR (%d Sites)", len(state.Sites)))
 	for _, site := range state.Sites {
 		_ = DoctorWithFix(site.Domain, autoFix)
 	}

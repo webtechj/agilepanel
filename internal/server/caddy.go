@@ -16,9 +16,7 @@ import (
 
 const caddyfileTemplateStr = `# Global Options Block
 {
-    admin unix//run/caddy/admin.sock {
-        permissions 0600
-    }
+    admin unix//run/caddy/admin.sock
     {{if and .Global.AdminEmail (ne .Global.AdminEmail "admin@localhost")}}email {{.Global.AdminEmail}}{{end}}
     servers {
         protocols h1 h2 h3
@@ -307,9 +305,10 @@ func WriteCaddyfile(state *config.State) error {
 		return fmt.Errorf("failed to create Caddy config folder: %w", err)
 	}
 
-	// Ensure /run/caddy runtime folder exists for the admin unix socket on Linux
+	// Ensure /run/caddy runtime folder exists with 0700 permissions (caddy:caddy) to restrict admin unix socket access
 	if runtime.GOOS == "linux" {
-		_ = os.MkdirAll("/run/caddy", 0755)
+		_ = os.MkdirAll("/run/caddy", 0700)
+		_ = os.Chmod("/run/caddy", 0700)
 		_ = exec.Command("chown", "caddy:caddy", "/run/caddy").Run()
 	}
 
@@ -325,6 +324,37 @@ func WriteCaddyfile(state *config.State) error {
 	return nil
 }
 
+// IsCaddyActive returns true if the caddy systemd service is currently active.
+func IsCaddyActive() bool {
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	return exec.Command("systemctl", "is-active", "caddy").Run() == nil
+}
+
+// ValidateCaddyfile runs `caddy validate` against the configured Caddyfile.
+func ValidateCaddyfile(state *config.State) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	caddyPath := state.Global.CaddyPath
+	if caddyPath == "" {
+		caddyPath = "caddy"
+	}
+	cmd := exec.Command(caddyPath, "validate", "--config", state.Global.CaddyConfigPath)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(out.String())
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
+}
+
 // ReloadCaddy triggers a reload of the Caddy configuration, or starts it if it is not running.
 func ReloadCaddy(state *config.State) error {
 	caddyPath := state.Global.CaddyPath
@@ -336,11 +366,7 @@ func ReloadCaddy(state *config.State) error {
 	}
 
 	// Check if Caddy is currently active
-	isActive := false
-	statusCmd := exec.Command("systemctl", "is-active", "caddy")
-	if err := statusCmd.Run(); err == nil {
-		isActive = true
-	}
+	isActive := IsCaddyActive()
 
 	if isActive {
 		// Use caddy reload with explicit unix socket address for zero-downtime config updates
@@ -357,8 +383,10 @@ func ReloadCaddy(state *config.State) error {
 			// If reload fails, fallback to systemctl restart
 			fmt.Printf("Caddy reload failed, falling back to restart: %v (stderr: %s)\n", err, stderr.String())
 			restartCmd := exec.Command("systemctl", "restart", "caddy")
+			var restartErr bytes.Buffer
+			restartCmd.Stderr = &restartErr
 			if err := restartCmd.Run(); err != nil {
-				return fmt.Errorf("failed to restart Caddy: %w", err)
+				return fmt.Errorf("failed to restart Caddy: %w (%s)", err, strings.TrimSpace(restartErr.String()))
 			}
 		} else {
 			fmt.Println("Caddy: Reloaded configuration successfully.")
@@ -367,8 +395,10 @@ func ReloadCaddy(state *config.State) error {
 		// Caddy is stopped or failed, restart to boot it up
 		fmt.Println("Caddy is not running. Starting Caddy service...")
 		restartCmd := exec.Command("systemctl", "restart", "caddy")
+		var restartErr bytes.Buffer
+		restartCmd.Stderr = &restartErr
 		if err := restartCmd.Run(); err != nil {
-			return fmt.Errorf("failed to start Caddy: %w", err)
+			return fmt.Errorf("failed to start Caddy: %w (%s)", err, strings.TrimSpace(restartErr.String()))
 		}
 	}
 
