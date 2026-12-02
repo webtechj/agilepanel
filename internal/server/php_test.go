@@ -42,11 +42,11 @@ func TestGeneratePHPPool(t *testing.T) {
 	if !strings.Contains(content, "pm = ondemand") {
 		t.Error("expected default pm = ondemand for standard site")
 	}
-	if !strings.Contains(content, "pm.process_idle_timeout = 15s") {
-		t.Error("expected process_idle_timeout = 15s")
+	if !strings.Contains(content, "pm.process_idle_timeout = 10s") {
+		t.Error("expected process_idle_timeout = 10s")
 	}
-	if !strings.Contains(content, "pm.max_requests = 500") {
-		t.Error("expected max_requests = 500")
+	if !strings.Contains(content, "pm.max_requests = 300") {
+		t.Error("expected max_requests = 300")
 	}
 	if !strings.Contains(content, "pm.status_path = /fpm-status") {
 		t.Error("expected status_path to be configured")
@@ -108,8 +108,8 @@ func TestGeneratePHPPoolCustomMemory(t *testing.T) {
 	if !strings.Contains(content, "pm.start_servers =") {
 		t.Errorf("expected pm.start_servers in dynamic mode, got:\n%s", content)
 	}
-	if !strings.Contains(content, "pm.max_requests = 1000") {
-		t.Errorf("expected pm.max_requests = 1000 for woocommerce, got:\n%s", content)
+	if !strings.Contains(content, "pm.max_requests = 500") {
+		t.Errorf("expected pm.max_requests = 500 for woocommerce, got:\n%s", content)
 	}
 	if !strings.Contains(content, "php_admin_value[memory_limit] = 256M") {
 		t.Errorf("expected memory_limit = 256M for woocommerce/heavy site, got:\n%s", content)
@@ -155,9 +155,28 @@ func TestCalculatePHPMaxChildren(t *testing.T) {
 }
 
 func TestCalculateMultiSitePHPMaxChildren(t *testing.T) {
+	ram1GB := int64(1024 * 1024)
+	ram2GB := int64(2048 * 1024)
 	ram4GB := int64(4096 * 1024)
 
-	// Single site on 4GB
+	// 1GB tests
+	single1GB := CalculateMultiSitePHPMaxChildren(ram1GB, "wp", 1)
+	if single1GB < 4 || single1GB > 10 {
+		t.Errorf("expected 4-10 workers for 1 site on 1GB RAM, got %d", single1GB)
+	}
+	fiveSites1GB := CalculateMultiSitePHPMaxChildren(ram1GB, "wp", 5)
+	if fiveSites1GB < 1 || fiveSites1GB > 2 {
+		t.Errorf("expected 1-2 workers for 5 sites on 1GB RAM, got %d", fiveSites1GB)
+	}
+
+	// 2GB tests
+	single2GB := CalculateMultiSitePHPMaxChildren(ram2GB, "wp", 1)
+	fiveSites2GB := CalculateMultiSitePHPMaxChildren(ram2GB, "wp", 5)
+	if fiveSites2GB >= single2GB || fiveSites2GB < 2 {
+		t.Errorf("expected 2-4 workers per site for 5 sites on 2GB RAM, got %d", fiveSites2GB)
+	}
+
+	// 4GB tests
 	singleSite := CalculateMultiSitePHPMaxChildren(ram4GB, "wp", 1)
 	if singleSite < 25 || singleSite > 45 {
 		t.Errorf("expected 25-45 workers for 1 site on 4GB RAM, got %d", singleSite)
@@ -174,8 +193,8 @@ func TestCalculateMultiSitePHPMaxChildren(t *testing.T) {
 
 	// 20 sites on 4GB
 	twentySites := CalculateMultiSitePHPMaxChildren(ram4GB, "wp", 20)
-	if twentySites < 2 || twentySites > 5 {
-		t.Errorf("expected 2-5 workers per site for 20 sites on 4GB RAM, got %d", twentySites)
+	if twentySites < 1 || twentySites > 5 {
+		t.Errorf("expected 1-5 workers per site for 20 sites on 4GB RAM, got %d", twentySites)
 	}
 }
 

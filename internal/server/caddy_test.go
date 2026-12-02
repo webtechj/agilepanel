@@ -45,6 +45,12 @@ func TestGenerateCaddyfile(t *testing.T) {
 	}
 
 	// Verify global sections
+	if !strings.Contains(content, "admin unix//run/caddy/admin.sock") {
+		t.Error("expected Caddyfile to configure admin unix socket")
+	}
+	if strings.Contains(content, "permissions 0600") {
+		t.Error("Caddyfile admin block must not contain invalid 'permissions' subdirective")
+	}
 	if !strings.Contains(content, "protocols h1 h2 h3") {
 		t.Error("expected Caddyfile to include HTTP/3 activation protocols h1 h2 h3")
 	}

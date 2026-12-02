@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="agilepanel_logo.png" alt="AgilePanel Logo" width="280" />
+  <img src="assets/agilepanel_logo.png" alt="AgilePanel Logo" width="280" />
 </p>
 
 <h1 align="center">AgilePanel (<code>ap</code>)</h1>

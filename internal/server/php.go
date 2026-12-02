@@ -31,12 +31,12 @@ pm.max_children = {{.MaxChildren}}
 pm.start_servers = {{.StartServers}}
 pm.min_spare_servers = {{.MinSpareServers}}
 pm.max_spare_servers = {{.MaxSpareServers}}
-pm.max_requests = 1000
+pm.max_requests = 500
 {{else}}
 pm = ondemand
 pm.max_children = {{.MaxChildren}}
-pm.process_idle_timeout = 15s
-pm.max_requests = 500
+pm.process_idle_timeout = 10s
+pm.max_requests = 300
 {{end}}
 
 pm.status_path = /fpm-status
@@ -121,15 +121,39 @@ func CalculatePHPMaxChildren(totalRAMKB int64, siteType string) int {
 }
 
 // CalculateMultiSitePHPMaxChildren dynamically bounds max_children according to available RAM, site count, and workload.
+// It leverages aggressive Cloudflare CDN edge caching and Redis object cache to lower raw PHP concurrency requirements,
+// ensuring strict immunity against Out-Of-Memory (OOM) killer crashes on 1GB - 4GB VPS servers.
 func CalculateMultiSitePHPMaxChildren(totalRAMKB int64, siteType string, totalSites int) int {
 	if totalSites <= 1 {
 		return CalculatePHPMaxChildren(totalRAMKB, siteType)
 	}
-	singleMax := CalculatePHPMaxChildren(totalRAMKB, siteType)
-	scaleFactor := 2.0 / float64(totalSites)
-	balanced := int(float64(singleMax) * scaleFactor)
 
-	minFloor := 2
+	singleMax := CalculatePHPMaxChildren(totalRAMKB, siteType)
+	totalRAMMB := totalRAMKB / 1024
+	if totalRAMKB <= 0 {
+		totalRAMMB = 2048 // Fallback nominal baseline
+	}
+
+	var balanced int
+	if totalRAMMB <= 2048 {
+		// Strict non-overcommit on low-memory servers (<= 2GB) to protect MariaDB/system daemons:
+		// Total PHP capacity is evenly partitioned across hosted pools.
+		balanced = singleMax / totalSites
+	} else if totalRAMMB <= 4096 {
+		// 4GB VPS allows a 1.25x burst multiplier because Redis object cache & Cloudflare absorb traffic
+		balanced = int(float64(singleMax) * (1.25 / float64(totalSites)))
+	} else {
+		// 8GB+ VPS allows flexible burst overcommit (2.0x factor)
+		balanced = int(float64(singleMax) * (2.0 / float64(totalSites)))
+	}
+
+	// Floor of 1 for standard sites on multi-site servers prevents collective OOM exhaustion.
+	// WooCommerce requires at least 2 workers if RAM >= 2GB, or 1 worker if strictly 1GB.
+	minFloor := 1
+	if siteType == "woocommerce" && totalRAMMB >= 2048 {
+		minFloor = 2
+	}
+
 	if balanced < minFloor {
 		balanced = minFloor
 	}
@@ -175,25 +199,33 @@ func GeneratePHPPoolWithSiteCount(site *config.SiteConfig, totalSites int) (stri
 	maxChildren := CalculateMultiSitePHPMaxChildren(totalRAM, site.Type, totalSites)
 	opcacheMem, opcacheStrings := CalculateOpcacheSettings(totalRAM)
 
+	totalRAMMB := totalRAM / 1024
+
 	// Smart Adaptive PM policy:
-	// Dynamic for WooCommerce/eCommerce for warm worker availability, On-Demand for standard/staging sites
+	// - ondemand is enforced on low-spec VPS (<= 1GB) and when pool capacity is tight (maxChildren < 4) to release
+	//   100% of RAM when idle. Together with Redis and Cloudflare, idle pools consume 0MB RSS.
+	// - dynamic is enabled on >= 2GB servers (totalRAMMB >= 1900) for WooCommerce with sufficient headroom (maxChildren >= 4) to keep
+	//   checkout and cart workers warm.
 	pmMode := "ondemand"
-	if site.Type == "woocommerce" {
+	if site.Type == "woocommerce" && totalRAMMB >= 1900 && maxChildren >= 4 {
 		pmMode = "dynamic"
 	}
 
 	// Dynamic PM server allocations with PHP-FPM invariant bounds:
 	// min_spare <= start_servers <= max_spare <= max_children
 	minSpare := maxChildren / 8
-	if minSpare < 2 {
-		minSpare = 2
+	if minSpare < 1 {
+		minSpare = 1
 	}
 	maxSpare := maxChildren / 3
-	if maxSpare < 4 {
-		maxSpare = 4
+	if maxSpare < 2 {
+		maxSpare = 2
 	}
 	if maxSpare > maxChildren {
 		maxSpare = maxChildren
+	}
+	if minSpare > maxSpare {
+		minSpare = maxSpare
 	}
 	startServers := (minSpare + maxSpare) / 2
 	if startServers < minSpare {

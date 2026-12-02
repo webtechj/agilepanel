@@ -2,7 +2,7 @@
 # AgilePanel Git Pre-Commit Hook
 # Prevents unrequired files, AI outputs, runtime state, and build artifacts from being committed.
 
-FORBIDDEN_PATTERNS="^graphify-out/|^\.graphify|^\.agents/|^\.gemini/|^state\.json|^metrics_history\.json|^etc/|^var/|^tmp/|^data/|^telemetry/data/|\.log$|\.exe$|\.test$|\.out$|^\.env"
+FORBIDDEN_PATTERNS="^graphify-out/|^\.graphify|^\.agents/|^\.gemini/|^state\.json|^metrics_history\.json|^etc/|/etc/|^var/|^tmp/|^data/|^telemetry/data/|^ap-linux-amd64$|^ap$|^dist/|\.log$|\.exe$|\.test$|\.out$|^\.env"
 
 # Only check Added, Copied, or Modified files (ignore deletions of previously tracked unwanted files)
 STAGED_FORBIDDEN=$(git diff --cached --name-only --diff-filter=d | grep -E "$FORBIDDEN_PATTERNS")
