@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"os"
@@ -8,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"time"
+
+	"github.com/gofrs/flock"
 
 	"agilepanel/internal/config"
 )
@@ -48,6 +51,18 @@ func getMetricsPath() string {
 // LogMetrics collects system resource stats, appends to the log, and retains last 7 days of entries.
 func LogMetrics() error {
 	path := getMetricsPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+
+	fileLock := flock.New(path + ".lock")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	locked, err := fileLock.TryLockContext(ctx, 100*time.Millisecond)
+	if err == nil && locked {
+		defer func() { _ = fileLock.Unlock() }()
+	}
 
 	// 1. Read existing metrics if file exists
 	var samples []MetricSample
@@ -132,19 +147,14 @@ func LogMetrics() error {
 		}
 	}
 
-	// 4. Atomic write back to JSON
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
-	}
-
+	// 4. Atomic write back to JSON with owner-only permissions
 	data, err := json.MarshalIndent(retained, "", "  ")
 	if err != nil {
 		return err
 	}
 
 	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
 		return err
 	}
 

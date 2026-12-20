@@ -259,8 +259,26 @@ func TrimWWW(domain string) string {
 	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), "www.")
 }
 
+// hasUnsafeCaddyChars rejects characters that could inject directives into a Caddyfile block.
+func hasUnsafeCaddyChars(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00{}")
+}
+
 // GenerateCaddyfile programmatically generates the full Caddyfile configuration.
 func GenerateCaddyfile(state *config.State) (string, error) {
+	if hasUnsafeCaddyChars(state.Global.AdminUser) ||
+		hasUnsafeCaddyChars(state.Global.AdminEmail) ||
+		hasUnsafeCaddyChars(state.Global.AdminPasswordHash) {
+		return "", fmt.Errorf("invalid characters in global Caddy configuration")
+	}
+	for _, site := range state.Sites {
+		if hasUnsafeCaddyChars(site.Domain) ||
+			hasUnsafeCaddyChars(site.PublicDir) ||
+			hasUnsafeCaddyChars(site.PHPVersion) {
+			return "", fmt.Errorf("invalid characters in site Caddy configuration for %q", site.Domain)
+		}
+	}
+
 	tmpl, err := template.New("caddyfile").Funcs(template.FuncMap{
 		"isApex":  IsApexDomain,
 		"isWWW":   IsWWWDomain,

@@ -51,11 +51,11 @@ php_admin_value[upload_max_filesize] = 100M
 php_admin_value[post_max_size] = 100M
 php_admin_value[max_execution_time] = {{.MaxExecutionTime}}
 php_admin_value[max_input_vars] = {{.MaxInputVars}}
-php_admin_value[disable_functions] = exec,shell_exec,system,passthru,popen,proc_open,show_source
+php_admin_value[disable_functions] = exec,shell_exec,system,passthru,popen,proc_open,show_source,pcntl_exec,dl,posix_kill,posix_mkfifo,posix_setpgid,posix_setsid,posix_setuid
 php_admin_value[upload_tmp_dir] = /var/www/{{.Domain}}/tmp/
 php_admin_value[sys_temp_dir] = /var/www/{{.Domain}}/tmp/
 php_admin_value[session.save_path] = /var/www/{{.Domain}}/tmp/
-php_admin_value[open_basedir] = /var/www/{{.Domain}}/:/tmp/:/usr/share/php/
+php_admin_value[open_basedir] = /var/www/{{.Domain}}/:/usr/share/php/
 `
 
 // CalculatePHPMaxChildren dynamically bounds max_children according to available RAM and workload.
@@ -262,6 +262,13 @@ func GeneratePHPPoolWithSiteCount(site *config.SiteConfig, totalSites int) (stri
 		}
 	}
 
+	if strings.ContainsAny(site.Domain, "\r\n\x00[]") ||
+		strings.ContainsAny(site.SystemUser, "\r\n\x00[]") ||
+		strings.ContainsAny(site.PHPVersion, "\r\n\x00[]") ||
+		strings.ContainsAny(memoryLimit, "\r\n\x00[]") {
+		return "", fmt.Errorf("invalid characters in PHP pool configuration for %q", site.Domain)
+	}
+
 	tmpl, err := template.New("phppool").Parse(phpPoolTemplateStr)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse PHP pool template: %w", err)
@@ -390,6 +397,19 @@ type PHPPoolConfig struct {
 	OpenBasedir               string
 }
 
+var (
+	rePoolPM             = regexp.MustCompile(`^\s*pm\s*=\s*([a-zA-Z0-9_-]+)`)
+	rePoolMaxChildren    = regexp.MustCompile(`^\s*pm\.max_children\s*=\s*(\d+)`)
+	rePoolStartServers   = regexp.MustCompile(`^\s*pm\.start_servers\s*=\s*(\d+)`)
+	rePoolMinSpare       = regexp.MustCompile(`^\s*pm\.min_spare_servers\s*=\s*(\d+)`)
+	rePoolMaxSpare       = regexp.MustCompile(`^\s*pm\.max_spare_servers\s*=\s*(\d+)`)
+	rePoolMem            = regexp.MustCompile(`^\s*php_(?:admin_)?value\[memory_limit\]\s*=\s*([^ \r\n;]+)`)
+	rePoolOpcacheVal     = regexp.MustCompile(`^\s*php_(?:admin_)?value\[opcache\.validate_timestamps\]\s*=\s*(\d+)`)
+	rePoolOpcacheFreq    = regexp.MustCompile(`^\s*php_(?:admin_)?value\[opcache\.revalidate_freq\]\s*=\s*(\d+)`)
+	rePoolDisableFuncs   = regexp.MustCompile(`^\s*php_(?:admin_)?value\[disable_functions\]\s*=\s*([^ \r\n;]+)`)
+	rePoolOpenBasedir    = regexp.MustCompile(`^\s*php_(?:admin_)?value\[open_basedir\]\s*=\s*([^ \r\n;]+)`)
+)
+
 // ReadPHPPoolConfig parses an existing PHP-FPM pool configuration file from disk.
 func ReadPHPPoolConfig(version string, domain string) (*PHPPoolConfig, error) {
 	poolPath := GetPHPPoolPath(version, domain)
@@ -406,17 +426,6 @@ func ReadPHPPoolConfig(version string, domain string) (*PHPPoolConfig, error) {
 		OpcacheValidateTimestamps: 1, // Default baseline if not overridden
 	}
 
-	rePM := regexp.MustCompile(`^\s*pm\s*=\s*([a-zA-Z0-9_-]+)`)
-	reMaxChildren := regexp.MustCompile(`^\s*pm\.max_children\s*=\s*(\d+)`)
-	reStartServers := regexp.MustCompile(`^\s*pm\.start_servers\s*=\s*(\d+)`)
-	reMinSpare := regexp.MustCompile(`^\s*pm\.min_spare_servers\s*=\s*(\d+)`)
-	reMaxSpare := regexp.MustCompile(`^\s*pm\.max_spare_servers\s*=\s*(\d+)`)
-	reMem := regexp.MustCompile(`^\s*php_(?:admin_)?value\[memory_limit\]\s*=\s*([^ \r\n;]+)`)
-	reOpcacheVal := regexp.MustCompile(`^\s*php_(?:admin_)?value\[opcache\.validate_timestamps\]\s*=\s*(\d+)`)
-	reOpcacheFreq := regexp.MustCompile(`^\s*php_(?:admin_)?value\[opcache\.revalidate_freq\]\s*=\s*(\d+)`)
-	reDisableFuncs := regexp.MustCompile(`^\s*php_(?:admin_)?value\[disable_functions\]\s*=\s*([^ \r\n;]+)`)
-	reOpenBasedir := regexp.MustCompile(`^\s*php_(?:admin_)?value\[open_basedir\]\s*=\s*([^ \r\n;]+)`)
-
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -425,25 +434,25 @@ func ReadPHPPoolConfig(version string, domain string) (*PHPPoolConfig, error) {
 			continue
 		}
 
-		if m := rePM.FindStringSubmatch(line); len(m) > 1 {
+		if m := rePoolPM.FindStringSubmatch(line); len(m) > 1 {
 			cfg.PM = m[1]
-		} else if m := reMaxChildren.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolMaxChildren.FindStringSubmatch(line); len(m) > 1 {
 			cfg.MaxChildren, _ = strconv.Atoi(m[1])
-		} else if m := reStartServers.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolStartServers.FindStringSubmatch(line); len(m) > 1 {
 			cfg.StartServers, _ = strconv.Atoi(m[1])
-		} else if m := reMinSpare.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolMinSpare.FindStringSubmatch(line); len(m) > 1 {
 			cfg.MinSpareServers, _ = strconv.Atoi(m[1])
-		} else if m := reMaxSpare.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolMaxSpare.FindStringSubmatch(line); len(m) > 1 {
 			cfg.MaxSpareServers, _ = strconv.Atoi(m[1])
-		} else if m := reMem.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolMem.FindStringSubmatch(line); len(m) > 1 {
 			cfg.MemoryLimit = m[1]
-		} else if m := reOpcacheVal.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolOpcacheVal.FindStringSubmatch(line); len(m) > 1 {
 			cfg.OpcacheValidateTimestamps, _ = strconv.Atoi(m[1])
-		} else if m := reOpcacheFreq.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolOpcacheFreq.FindStringSubmatch(line); len(m) > 1 {
 			cfg.OpcacheRevalidateFreq, _ = strconv.Atoi(m[1])
-		} else if m := reDisableFuncs.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolDisableFuncs.FindStringSubmatch(line); len(m) > 1 {
 			cfg.DisableFunctions = m[1]
-		} else if m := reOpenBasedir.FindStringSubmatch(line); len(m) > 1 {
+		} else if m := rePoolOpenBasedir.FindStringSubmatch(line); len(m) > 1 {
 			cfg.OpenBasedir = m[1]
 		}
 	}

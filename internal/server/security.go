@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -122,25 +123,42 @@ func SecureServer() error {
 	if runtime.GOOS == "linux" {
 		sshdPath := "/etc/ssh/sshd_config"
 		if data, err := os.ReadFile(sshdPath); err == nil {
-			content := string(data)
+			lines := strings.Split(string(data), "\n")
 			modified := false
+			foundDirective := false
 
-			// Ensure PermitRootLogin is either prohibit-password or we warn user
-			// We will set PermitRootLogin to prohibit-password (allows keys, blocks passwords for root)
-			if strings.Contains(content, "PermitRootLogin yes") {
-				content = strings.ReplaceAll(content, "PermitRootLogin yes", "PermitRootLogin prohibit-password")
-				modified = true
-			} else if !strings.Contains(content, "PermitRootLogin prohibit-password") && !strings.Contains(content, "PermitRootLogin no") {
-				content += "\nPermitRootLogin prohibit-password\n"
+			for i, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+					continue
+				}
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 2 && strings.EqualFold(fields[0], "PermitRootLogin") {
+					foundDirective = true
+					val := strings.ToLower(fields[1])
+					if val == "yes" {
+						lines[i] = "PermitRootLogin prohibit-password"
+						modified = true
+					}
+				}
+			}
+			if !foundDirective {
+				lines = append(lines, "PermitRootLogin prohibit-password")
 				modified = true
 			}
 
 			if modified {
-				if err := os.WriteFile(sshdPath, []byte(content), 0644); err == nil {
-					fmt.Println("Security: SSH Configuration hardened (PermitRootLogin set to prohibit-password).")
-					// Reload SSH daemon
-					_ = exec.Command("systemctl", "reload", "ssh").Run()
-					_ = exec.Command("systemctl", "reload", "sshd").Run()
+				newContent := strings.Join(lines, "\n")
+				if err := os.WriteFile(sshdPath, []byte(newContent), 0644); err == nil {
+					if err := exec.Command("sshd", "-t").Run(); err != nil {
+						// Revert immediately if sshd config validation fails
+						_ = os.WriteFile(sshdPath, data, 0644)
+						fmt.Printf("Security Warning: Reverted sshd_config because 'sshd -t' failed: %v\n", err)
+					} else {
+						fmt.Println("Security: SSH Configuration hardened (PermitRootLogin set to prohibit-password).")
+						_ = exec.Command("systemctl", "reload", "ssh").Run()
+						_ = exec.Command("systemctl", "reload", "sshd").Run()
+					}
 				}
 			}
 		}
@@ -170,6 +188,7 @@ func CleanServer() error {
 	fmt.Println("AgilePanel: Starting system disk space cleanup...")
 
 	// 1. Clear rotated logs and vacuum journald
+	rotatedLogRegex := regexp.MustCompile(`\.log\.\d+$`)
 	if runtime.GOOS == "linux" {
 		fmt.Println("Cleanup: Removing rotated and expired log files...")
 		_ = filepath.Walk("/var/log", func(path string, info os.FileInfo, err error) error {
@@ -178,7 +197,7 @@ func CleanServer() error {
 			}
 			if !info.IsDir() {
 				name := info.Name()
-				if strings.HasSuffix(name, ".gz") || strings.Contains(name, ".log.") || strings.HasSuffix(name, ".old") {
+				if strings.HasSuffix(name, ".gz") || rotatedLogRegex.MatchString(name) || strings.HasSuffix(name, ".old") {
 					_ = os.Remove(path)
 				}
 			}

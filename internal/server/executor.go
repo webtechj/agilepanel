@@ -153,8 +153,10 @@ func AttemptAutoHealing(res *ExecutionResult, opts CommandOptions) (bool, string
 	}
 
 	// 2. Stale WP-CLI core updater lock transient
-	if strings.Contains(combined, "Another update is currently in progress") && opts.SitePublicDir != "" {
-		delCmd := exec.Command("sudo", "-u", opts.RunAsUser, "wp", "transient", "delete", "core_updater.lock", "--path="+opts.SitePublicDir)
+	if strings.Contains(combined, "Another update is currently in progress") && opts.SitePublicDir != "" && opts.RunAsUser != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		delCmd := exec.CommandContext(ctx, "sudo", "-u", opts.RunAsUser, "wp", "transient", "delete", "core_updater.lock", "--path="+opts.SitePublicDir)
 		_ = delCmd.Run()
 		return true, "Purged stale WordPress core_updater.lock transient"
 	}
@@ -185,6 +187,31 @@ func AttemptAutoHealing(res *ExecutionResult, opts CommandOptions) (bool, string
 	}
 
 	return false, ""
+}
+
+// redactSensitiveArgs masks passwords and secret flag values before formatting errors.
+func redactSensitiveArgs(args []string) []string {
+	sensitivePrefixes := []string{"--dbpass=", "--admin_password=", "--user_pass=", "--password="}
+	out := make([]string, len(args))
+	for i, arg := range args {
+		redacted := arg
+		for _, p := range sensitivePrefixes {
+			if strings.HasPrefix(arg, p) {
+				redacted = p + "[REDACTED]"
+				break
+			}
+		}
+		if strings.Contains(redacted, "IDENTIFIED BY '") {
+			if start := strings.Index(redacted, "IDENTIFIED BY '"); start != -1 {
+				rest := redacted[start+len("IDENTIFIED BY '"):]
+				if end := strings.Index(rest, "'"); end != -1 {
+					redacted = redacted[:start+len("IDENTIFIED BY '")] + "[REDACTED]" + rest[end:]
+				}
+			}
+		}
+		out[i] = redacted
+	}
+	return out
 }
 
 // DiagnoseCommandFailure parses command output to provide human-readable root-cause and remediation.
@@ -239,7 +266,7 @@ func DiagnoseCommandFailure(cmd string, args []string, res *ExecutionResult, ori
 	}
 
 	return fmt.Errorf("Command Execution Failed: %s %s (Exit Code: %d)\n  ├─ Root Cause : %s\n  ├─ Output     : %s\n  └─ Remediation: %s",
-		cmd, strings.Join(args, " "), res.ExitCode, cause, displayOut, remedy)
+		cmd, strings.Join(redactSensitiveArgs(args), " "), res.ExitCode, cause, displayOut, remedy)
 }
 
 // SmartRunAsUser executes a command on Linux using sudo with full stdout/stderr capture and self-healing.

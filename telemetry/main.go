@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -40,11 +42,23 @@ type ServerRecord struct {
 
 var (
 	dataDir       string
+	ipHashKey     []byte
 	mu            sync.Mutex // Protects file operations from race conditions
 	cachedMetrics BadgeMetrics
 	cacheExpires  time.Time
 	uuidRegex     = regexp.MustCompile(`^[a-zA-Z0-9-]{10,64}$`)
 )
+
+func initIPHashKey() {
+	if secret := os.Getenv("IP_HASH_SECRET"); secret != "" {
+		ipHashKey = []byte(secret)
+		return
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err == nil {
+		ipHashKey = key
+	}
+}
 
 func main() {
 	port := os.Getenv("PORT")
@@ -57,18 +71,28 @@ func main() {
 		dataDir = "data/servers"
 	}
 
-	if err := os.MkdirAll(dataDir, 0755); err != nil {
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		log.Fatalf("Failed to create data directory: %v", err)
 	}
+
+	initIPHashKey()
 
 	http.HandleFunc("/", handleHome)
 	http.HandleFunc("/api/ping", handlePing)
 	http.HandleFunc("/api/badge", handleJSONBadge)
 	http.HandleFunc("/badge.svg", handleSVGBadge)
 
+	srv := &http.Server{
+		Addr:              ":" + port,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
 	log.Printf("Starting telemetry server on port %s...", port)
 	log.Printf("Storing records in: %s", dataDir)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("Server failed: %v", err)
 	}
 }
@@ -99,7 +123,7 @@ func getClientIP(r *http.Request) string {
 }
 
 func hashIP(ip string) string {
-	h := sha256.New()
+	h := hmac.New(sha256.New, ipHashKey)
 	h.Write([]byte(ip))
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -110,6 +134,7 @@ func handlePing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Bad request", http.StatusBadRequest)
@@ -126,6 +151,14 @@ func handlePing(w http.ResponseWriter, r *http.Request) {
 	payload.UUID = strings.TrimSpace(payload.UUID)
 	if !uuidRegex.MatchString(payload.UUID) || filepath.Base(payload.UUID) != payload.UUID {
 		http.Error(w, "Invalid UUID format", http.StatusBadRequest)
+		return
+	}
+	if len(payload.OS) > 32 || len(payload.Arch) > 32 || len(payload.Version) > 32 {
+		http.Error(w, "Invalid metadata length", http.StatusBadRequest)
+		return
+	}
+	if payload.SiteCount < 0 || payload.SiteCount > 10000 {
+		http.Error(w, "Invalid site count", http.StatusBadRequest)
 		return
 	}
 
@@ -153,7 +186,7 @@ func handlePing(w http.ResponseWriter, r *http.Request) {
 	// Write atomically (temp file + rename)
 	filePath := filepath.Join(dataDir, record.UUID+".json")
 	tmpPath := filePath + ".tmp"
-	if err := os.WriteFile(tmpPath, recordData, 0644); err != nil {
+	if err := os.WriteFile(tmpPath, recordData, 0600); err != nil {
 		http.Error(w, "Failed to write record", http.StatusInternalServerError)
 		return
 	}

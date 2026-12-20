@@ -123,7 +123,7 @@ func Backup(domain string) (retErr error) {
 
 	parentDir := server.GetSiteRootDir(targetSite.PublicDir) // /var/www/[domain]
 	backupDir := filepath.Join(parentDir, "backup")
-	_ = os.MkdirAll(backupDir, 0755)
+	_ = os.MkdirAll(backupDir, 0700)
 
 	hasDB := targetSite.DatabaseName != "" && targetSite.Type != "html"
 	dbSqlPath := filepath.Join(backupDir, fmt.Sprintf("%s-db.sql", domain))
@@ -201,7 +201,8 @@ func Backup(domain string) (retErr error) {
 	// 4. Reset correct ownership on backup directory and ZIP files
 	if runtime.GOOS == "linux" {
 		_ = exec.Command("chown", "-R", fmt.Sprintf("%s:caddy", targetSite.SystemUser), backupDir).Run()
-		_ = exec.Command("chmod", "-R", "0755", backupDir).Run()
+		_ = exec.Command("chmod", "0700", backupDir).Run()
+		_ = exec.Command("find", backupDir, "-type", "f", "-exec", "chmod", "0600", "{}", "+").Run()
 	}
 
 	// 5. Perform S3 upload if destination is "s3"
@@ -466,7 +467,7 @@ func DownloadS3BackupCLI(domain string, timestamp string) error {
 
 	parentDir := server.GetSiteRootDir(targetSite.PublicDir)
 	backupDir := filepath.Join(parentDir, "backup")
-	_ = os.MkdirAll(backupDir, 0755)
+	_ = os.MkdirAll(backupDir, 0700)
 
 	filesZipPath := filepath.Join(backupDir, fmt.Sprintf("%s-files.zip", domain))
 	dbZipPath := filepath.Join(backupDir, fmt.Sprintf("%s-db.zip", domain))
@@ -492,7 +493,8 @@ func DownloadS3BackupCLI(domain string, timestamp string) error {
 
 	if runtime.GOOS == "linux" {
 		_ = exec.Command("chown", "-R", fmt.Sprintf("%s:caddy", targetSite.SystemUser), backupDir).Run()
-		_ = exec.Command("chmod", "-R", "0755", backupDir).Run()
+		_ = exec.Command("chmod", "0700", backupDir).Run()
+		_ = exec.Command("find", backupDir, "-type", "f", "-exec", "chmod", "0600", "{}", "+").Run()
 	}
 
 	ui.PrintSuccess("S3 Backup Download Completed")

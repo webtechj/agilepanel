@@ -9,7 +9,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const Version = "1.1.9"
+const Version = "1.2.0"
 
 var rootCmd = &cobra.Command{
 	Use:     "ap",
