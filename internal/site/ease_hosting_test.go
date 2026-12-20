@@ -1,6 +1,8 @@
 package site
 
 import (
+	"archive/zip"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -142,10 +144,29 @@ func TestEaseHostingFeatures(t *testing.T) {
 	backupDir := filepath.Join(parentDir, "backup")
 	_ = os.MkdirAll(backupDir, 0755)
 
+	writeValidMockZip := func(zipPath, entryName, content string) {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		w, err := zw.Create(entryName)
+		if err != nil {
+			t.Fatalf("failed to create zip entry: %v", err)
+		}
+		if _, err := w.Write([]byte(content)); err != nil {
+			t.Fatalf("failed to write zip entry: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("failed to close zip writer: %v", err)
+		}
+		if err := os.WriteFile(zipPath, buf.Bytes(), 0600); err != nil {
+			t.Fatalf("failed to write mock zip file: %v", err)
+		}
+	}
+
 	mockFilesZip := filepath.Join(backupDir, domain+"-files-20261013-120000.zip")
 	mockDbZip := filepath.Join(backupDir, domain+"-db-20261013-120000.zip")
-	_ = os.WriteFile(mockFilesZip, []byte("mock zip content"), 0644)
-	_ = os.WriteFile(mockDbZip, []byte("mock db zip content"), 0644)
+	writeValidMockZip(mockFilesZip, "htdocs/index.php", "<?php echo 'ok';")
+	writeValidMockZip(mockDbZip, domain+"-db.sql", "CREATE TABLE mock (id INT);")
 
 	err = Restore(domain, "latest")
 	if err != nil {

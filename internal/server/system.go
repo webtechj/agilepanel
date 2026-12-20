@@ -142,7 +142,12 @@ func ProvisionSiteDirectory(path string, systemUser string) error {
 
 // DeleteSiteDirectory deletes the site directory and all content.
 func DeleteSiteDirectory(path string) error {
-	parentDir := GetSiteRootDir(path) // /var/www/[domain]
+	parentDir := filepath.Clean(GetSiteRootDir(path)) // /var/www/[domain]
+	parentBase := filepath.Base(parentDir)
+	grandParent := filepath.Base(filepath.Dir(parentDir))
+	if parentDir == "" || parentDir == "/" || parentDir == "." || parentBase == "www" || grandParent != "www" {
+		return fmt.Errorf("security violation: refusing to delete unsafe directory path %q", parentDir)
+	}
 	if _, err := os.Stat(parentDir); err == nil {
 		if err := os.RemoveAll(parentDir); err != nil {
 			return fmt.Errorf("failed to delete site directory %s: %w", parentDir, err)
@@ -276,13 +281,14 @@ func FixPermissions(parentDir string, systemUser string) error {
 	findDirsCmd := exec.Command("find", parentDir, "-type", "d", "-exec", "chmod", "0750", "{}", "+")
 	_ = findDirsCmd.Run()
 
-	// 3. Set file permissions recursively to 0644
-	findFilesCmd := exec.Command("find", parentDir, "-type", "f", "-exec", "chmod", "0644", "{}", "+")
+	// 3. Set file permissions recursively to 0644 (excluding backup/ which must stay private)
+	findFilesCmd := exec.Command("find", parentDir, "-path", filepath.Join(parentDir, "backup"), "-prune", "-o", "-type", "f", "-exec", "chmod", "0644", "{}", "+")
 	_ = findFilesCmd.Run()
 
 	// 4. Secure backup and tmp directories specifically
 	backupDir := filepath.Join(parentDir, "backup")
 	_ = exec.Command("chmod", "0700", backupDir).Run()
+	_ = exec.Command("find", backupDir, "-type", "f", "-exec", "chmod", "0600", "{}", "+").Run()
 	tmpDir := filepath.Join(parentDir, "tmp")
 	_ = exec.Command("chmod", "0750", tmpDir).Run()
 
@@ -306,7 +312,7 @@ func ResolvePublicIP() string {
 	resp, err := client.Get("https://api.ipify.org")
 	if err == nil {
 		defer resp.Body.Close()
-		ipBytes, err := io.ReadAll(resp.Body)
+		ipBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64))
 		if err == nil {
 			ip := strings.TrimSpace(string(ipBytes))
 			if net.ParseIP(ip) != nil {
@@ -339,6 +345,15 @@ func SafeExtractZip(srcZip string, destDir string) error {
 	defer r.Close()
 
 	destDirClean := filepath.Clean(destDir)
+	const (
+		maxZipFiles      = 50000
+		maxZipFileBytes  = int64(2) << 30  // 2 GB per file
+		maxZipTotalBytes = int64(10) << 30 // 10 GB total extracted
+	)
+	if len(r.File) > maxZipFiles {
+		return fmt.Errorf("security violation: zip contains too many files (%d > %d)", len(r.File), maxZipFiles)
+	}
+	var totalWritten int64
 
 	for _, f := range r.File {
 		// Clean and sanitize target path
@@ -385,11 +400,20 @@ func SafeExtractZip(srcZip string, destDir string) error {
 			return fmt.Errorf("failed to create file '%s': %w", targetPathClean, err)
 		}
 
-		_, copyErr := io.Copy(outFile, rc)
+		written, copyErr := io.Copy(outFile, io.LimitReader(rc, maxZipFileBytes+1))
 		rc.Close()
 		outFile.Close()
 		if copyErr != nil {
 			return fmt.Errorf("failed to write content to '%s': %w", targetPathClean, copyErr)
+		}
+		if written > maxZipFileBytes {
+			_ = os.Remove(targetPathClean)
+			return fmt.Errorf("security violation: extracted file '%s' exceeds maximum allowed size", f.Name)
+		}
+		totalWritten += written
+		if totalWritten > maxZipTotalBytes {
+			_ = os.Remove(targetPathClean)
+			return fmt.Errorf("security violation: zip extraction exceeds maximum total size")
 		}
 	}
 

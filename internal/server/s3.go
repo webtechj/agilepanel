@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -47,6 +48,32 @@ func getSignatureKey(secret, dateStamp, regionName, serviceName string) []byte {
 	return kSigning
 }
 
+// resolveS3Creds extracts and validates S3 configuration from global state.
+func resolveS3Creds(state *config.State) (endpoint, bucket, region, accessKey, secretKey string, err error) {
+	endpoint = state.Global.S3Endpoint
+	bucket = state.Global.S3Bucket
+	region = state.Global.S3Region
+	accessKey = state.Global.S3AccessKey
+	secretKey = state.Global.S3SecretKey
+	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
+		return "", "", "", "", "", fmt.Errorf("S3 credentials not configured")
+	}
+	if region == "" {
+		region = "us-east-1"
+	}
+	return endpoint, bucket, region, accessKey, secretKey, nil
+}
+
+// isLocalEndpoint returns true only when endpoint's hostname is strictly loopback.
+func isLocalEndpoint(endpoint string) bool {
+	host := endpoint
+	if h, _, err := net.SplitHostPort(endpoint); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
 // getS3URL builds a standard S3 compatible endpoint URL.
 func getS3URL(endpoint, bucket, s3Key string) string {
 	endpoint = strings.TrimPrefix(endpoint, "http://")
@@ -59,7 +86,7 @@ func getS3URL(endpoint, bucket, s3Key string) string {
 	}
 
 	protocol := "https://"
-	if strings.Contains(endpoint, "localhost") || strings.Contains(endpoint, "127.0.0.1") {
+	if isLocalEndpoint(endpoint) {
 		protocol = "http://"
 	}
 
@@ -129,18 +156,9 @@ func buildS3Request(method, urlStr, s3Key, region, bucket, accessKey, secretKey 
 
 // UploadToS3 uploads a local file to S3 storage.
 func UploadToS3(localPath string, s3Key string, state *config.State) error {
-	endpoint := state.Global.S3Endpoint
-	bucket := state.Global.S3Bucket
-	region := state.Global.S3Region
-	accessKey := state.Global.S3AccessKey
-	secretKey := state.Global.S3SecretKey
-
-	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
+	endpoint, bucket, region, accessKey, secretKey, err := resolveS3Creds(state)
+	if err != nil {
 		return fmt.Errorf("S3 credentials not set in global configurations")
-	}
-
-	if region == "" {
-		region = "us-east-1"
 	}
 
 	file, err := os.Open(localPath)
@@ -168,7 +186,7 @@ func UploadToS3(localPath string, s3Key string, state *config.State) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("S3 upload failed with status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
@@ -177,18 +195,9 @@ func UploadToS3(localPath string, s3Key string, state *config.State) error {
 
 // ListS3Backups lists all object keys matching the prefix backups/[domain]/.
 func ListS3Backups(domain string, state *config.State) ([]string, error) {
-	endpoint := state.Global.S3Endpoint
-	bucket := state.Global.S3Bucket
-	region := state.Global.S3Region
-	accessKey := state.Global.S3AccessKey
-	secretKey := state.Global.S3SecretKey
-
-	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
-		return nil, fmt.Errorf("S3 credentials not configured")
-	}
-
-	if region == "" {
-		region = "us-east-1"
+	endpoint, bucket, region, accessKey, secretKey, err := resolveS3Creds(state)
+	if err != nil {
+		return nil, err
 	}
 
 	prefix := fmt.Sprintf("backups/%s/", domain)
@@ -213,7 +222,7 @@ func ListS3Backups(domain string, state *config.State) ([]string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("S3 list failed with status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
@@ -233,18 +242,9 @@ func ListS3Backups(domain string, state *config.State) ([]string, error) {
 
 // DownloadFromS3 downloads an object from S3 storage to local path.
 func DownloadFromS3(s3Key string, localPath string, state *config.State) error {
-	endpoint := state.Global.S3Endpoint
-	bucket := state.Global.S3Bucket
-	region := state.Global.S3Region
-	accessKey := state.Global.S3AccessKey
-	secretKey := state.Global.S3SecretKey
-
-	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
-		return fmt.Errorf("S3 credentials not configured")
-	}
-
-	if region == "" {
-		region = "us-east-1"
+	endpoint, bucket, region, accessKey, secretKey, err := resolveS3Creds(state)
+	if err != nil {
+		return err
 	}
 
 	urlStr := getS3URL(endpoint, bucket, s3Key)
@@ -261,12 +261,12 @@ func DownloadFromS3(s3Key string, localPath string, state *config.State) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("S3 download failed with status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	_ = os.MkdirAll(filepath.Dir(localPath), 0755)
-	outFile, err := os.Create(localPath)
+	_ = os.MkdirAll(filepath.Dir(localPath), 0700)
+	outFile, err := os.OpenFile(localPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -306,7 +306,7 @@ func DeleteFromS3(s3Key string, state *config.State) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("S3 delete failed with status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 

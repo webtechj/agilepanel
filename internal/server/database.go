@@ -20,10 +20,14 @@ func ValidateSQLIdentifier(ident string) error {
 	return nil
 }
 
-// EscapeSQLString escapes single quotes and backslashes for safe embedding in SQL statements.
+// EscapeSQLString escapes single quotes, backslashes, and control characters for safe embedding in SQL statements.
 func EscapeSQLString(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "'", "\\'")
+	s = strings.ReplaceAll(s, "\x00", "\\0")
+	s = strings.ReplaceAll(s, "\n", "\\n")
+	s = strings.ReplaceAll(s, "\r", "\\r")
+	s = strings.ReplaceAll(s, "\x1a", "\\Z")
 	return s
 }
 
@@ -97,8 +101,9 @@ func CreateDatabase(dbName string, dbUser string, dbPassword string) error {
 		Timeout:       30 * time.Second,
 		AllowAutoHeal: true,
 		RetryCount:    1,
+		Stdin:         strings.NewReader(sqlQuery),
 	}
-	_, err := SmartExecute("mysql", []string{"-u", "root", "-e", sqlQuery}, opts)
+	_, err := SmartExecute("mysql", []string{"-u", "root"}, opts)
 	if err != nil {
 		return fmt.Errorf("failed to create database and user: %w", err)
 	}
@@ -131,8 +136,9 @@ func DeleteDatabase(dbName string, dbUser string) error {
 		Timeout:       30 * time.Second,
 		AllowAutoHeal: true,
 		RetryCount:    1,
+		Stdin:         strings.NewReader(sqlQuery),
 	}
-	_, err := SmartExecute("mysql", []string{"-u", "root", "-e", sqlQuery}, opts)
+	_, err := SmartExecute("mysql", []string{"-u", "root"}, opts)
 	if err != nil {
 		return fmt.Errorf("failed to delete database and user: %w", err)
 	}

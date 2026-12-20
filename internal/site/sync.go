@@ -14,6 +14,13 @@ import (
 	"agilepanel/internal/ui"
 )
 
+var (
+	updateBranchRegex = regexp.MustCompile(`^[a-zA-Z0-9._/-]+$`)
+	wpDBNameRegex     = regexp.MustCompile(`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
+	wpDBUserRegex     = regexp.MustCompile(`define\s*\(\s*['"]DB_USER['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
+	wpDBPassRegex     = regexp.MustCompile(`define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
+)
+
 // SelfUpdate downloads the latest ap binary from GitHub to replace the running executable.
 // By default it fetches from the latest stable GitHub Release.
 // Set AGILEPANEL_UPDATE_BRANCH (e.g. "development") to override and pull from a raw branch instead.
@@ -28,6 +35,9 @@ func SelfUpdate() error {
 
 	var url string
 	if branch != "" {
+		if !updateBranchRegex.MatchString(branch) || strings.Contains(branch, "..") {
+			return fmt.Errorf("invalid AGILEPANEL_UPDATE_BRANCH value %q", branch)
+		}
 		url = fmt.Sprintf("https://raw.githubusercontent.com/webtechj/agilepanel/%s/ap-linux-amd64", branch)
 		fmt.Printf("Self-Update: Using branch override '%s'...\n", branch)
 	} else {
@@ -128,12 +138,7 @@ func Sync() error {
 					// Detect PHP version
 					phpVersion := s.Global.DefaultPHPVersion
 					for _, v := range s.Global.SupportedPHPVersions {
-						var poolPath string
-						if runtime.GOOS == "linux" {
-							poolPath = fmt.Sprintf("/etc/php/%s/fpm/pool.d/%s.conf", v, domain)
-						} else {
-							poolPath = filepath.Join("etc", "php", v, "fpm", "pool.d", domain+".conf")
-						}
+						poolPath := server.GetPHPPoolPath(v, domain)
 						if _, err := os.Stat(poolPath); err == nil {
 							phpVersion = v
 							break
@@ -161,30 +166,17 @@ func Sync() error {
 					dbUser := ""
 					dbPass := ""
 
-					// Search for wp-config.php (could be in htdocs or parent domain folder)
-					wpConfigSearchPaths := []string{
-						filepath.Join(htdocsPath, "wp-config.php"),
-						filepath.Join(domainPath, "wp-config.php"),
-					}
-					for _, path := range wpConfigSearchPaths {
-						if _, err := os.Stat(path); err == nil {
-							contentBytes, err := os.ReadFile(path)
-							if err == nil {
-								content := string(contentBytes)
-								dbNameRegex := regexp.MustCompile(`define\s*\(\s*['"]DB_NAME['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
-								dbUserRegex := regexp.MustCompile(`define\s*\(\s*['"]DB_USER['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
-								dbPassRegex := regexp.MustCompile(`define\s*\(\s*['"]DB_PASSWORD['"]\s*,\s*['"]([^'"]+)['"]\s*\)`)
-
-								if match := dbNameRegex.FindStringSubmatch(content); len(match) > 1 {
-									dbName = match[1]
-								}
-								if match := dbUserRegex.FindStringSubmatch(content); len(match) > 1 {
-									dbUser = match[1]
-								}
-								if match := dbPassRegex.FindStringSubmatch(content); len(match) > 1 {
-									dbPass = match[1]
-								}
-								break
+					if wpCfgPath := server.FindWPConfigPath(publicDir); wpCfgPath != "" {
+						if contentBytes, err := os.ReadFile(wpCfgPath); err == nil {
+							content := string(contentBytes)
+							if match := wpDBNameRegex.FindStringSubmatch(content); len(match) > 1 {
+								dbName = match[1]
+							}
+							if match := wpDBUserRegex.FindStringSubmatch(content); len(match) > 1 {
+								dbUser = match[1]
+							}
+							if match := wpDBPassRegex.FindStringSubmatch(content); len(match) > 1 {
+								dbPass = match[1]
 							}
 						}
 					}
@@ -229,11 +221,19 @@ func Sync() error {
 			_, _ = server.DeleteOrphanedPHPPools(site.Domain, site.PHPVersion, s.Global.SupportedPHPVersions)
 
 			siteCopy := site
-			if err := server.WritePHPPool(&siteCopy); err != nil {
+			if err := server.WritePHPPoolWithSiteCount(&siteCopy, len(s.Sites)); err != nil {
 				ui.PrintWarning(fmt.Sprintf("Failed to write PHP pool config for %s: %v", site.Domain, err))
 			}
 			if err := server.ReloadPHP(site.PHPVersion); err != nil {
 				ui.PrintWarning(fmt.Sprintf("Failed to reload PHP FPM version %s: %v", site.PHPVersion, err))
+			}
+			// Self-heal legacy backup directory permissions on upgrade
+			if runtime.GOOS == "linux" {
+				backupDir := filepath.Join(server.GetSiteRootDir(site.PublicDir), "backup")
+				if _, err := os.Stat(backupDir); err == nil {
+					_ = exec.Command("chmod", "0700", backupDir).Run()
+					_ = exec.Command("find", backupDir, "-type", "f", "-exec", "chmod", "0600", "{}", "+").Run()
+				}
 			}
 		}
 
@@ -245,6 +245,15 @@ func Sync() error {
 		ui.PrintStep(4, "Reloading Caddy service...")
 		if err := server.ReloadCaddy(s); err != nil {
 			return fmt.Errorf("failed to reload Caddy: %w", err)
+		}
+
+		// Self-heal legacy phpMyAdmin world-writable temp dir if installed
+		if runtime.GOOS == "linux" {
+			if _, err := os.Stat("/usr/share/phpmyadmin/config.inc.php"); err == nil {
+				_ = os.MkdirAll("/var/lib/phpmyadmin/tmp", 0700)
+				_ = exec.Command("chown", "-R", "www-data:www-data", "/var/lib/phpmyadmin/tmp").Run()
+				_ = exec.Command("chmod", "0700", "/var/lib/phpmyadmin/tmp").Run()
+			}
 		}
 
 		return nil

@@ -250,7 +250,7 @@ func Create(domain string, phpVersion string, siteType string, dbOpt string, imp
 			newSite.DatabasePass = ""
 		}
 
-		if err := server.WritePHPPool(&newSite); err != nil {
+		if err := server.WritePHPPoolWithSiteCount(&newSite, len(s.Sites)+1); err != nil {
 			if createDB {
 				_ = server.DeleteDatabase(dbName, dbUser)
 			}
@@ -294,8 +294,11 @@ func Create(domain string, phpVersion string, siteType string, dbOpt string, imp
 					var tempDir string
 
 					if strings.HasSuffix(strings.ToLower(importDB), ".zip") {
-						tempDir = filepath.Join(os.TempDir(), fmt.Sprintf("import_db_%s_%d", domain, time.Now().Unix()))
-						_ = os.MkdirAll(tempDir, 0700)
+						var tdErr error
+						tempDir, tdErr = os.MkdirTemp("", "agilepanel-import-db-*")
+						if tdErr != nil {
+							return fmt.Errorf("failed to create temp dir for database import: %w", tdErr)
+						}
 						defer os.RemoveAll(tempDir)
 
 						if err := server.SafeExtractZip(importDB, tempDir); err == nil {
@@ -350,10 +353,7 @@ func Create(domain string, phpVersion string, siteType string, dbOpt string, imp
 				}
 			}
 
-			if runtime.GOOS == "linux" {
-				_ = exec.Command("chown", "-R", systemUser+":www-data", htdocsPath).Run()
-				_ = exec.Command("chmod", "-R", "0755", htdocsPath).Run()
-			}
+			_ = server.FixPermissions(server.GetSiteRootDir(publicDir), systemUser)
 		} else if installWP {
 			wpAdminPassword, err = server.InstallWordPress(
 				systemUser,

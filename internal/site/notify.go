@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"time"
 
@@ -54,9 +55,9 @@ func notifyBackup(domain string, timestamp string, isS3 bool, state *config.Stat
 	}
 	var msg string
 	if err != nil {
-		msg = fmt.Sprintf("❌ <b>AgilePanel Backup Failed</b>\n\n<b>Domain:</b> %s\n<b>Destination:</b> %s\n<b>Timestamp:</b> %s\n<b>Error:</b> %v", domain, dest, timestamp, err)
+		msg = fmt.Sprintf("❌ <b>AgilePanel Backup Failed</b>\n\n<b>Domain:</b> %s\n<b>Destination:</b> %s\n<b>Timestamp:</b> %s\n<b>Error:</b> %s", html.EscapeString(domain), dest, html.EscapeString(timestamp), html.EscapeString(err.Error()))
 	} else {
-		msg = fmt.Sprintf("✅ <b>AgilePanel Backup Successful</b>\n\n<b>Domain:</b> %s\n<b>Destination:</b> %s\n<b>Timestamp:</b> %s", domain, dest, timestamp)
+		msg = fmt.Sprintf("✅ <b>AgilePanel Backup Successful</b>\n\n<b>Domain:</b> %s\n<b>Destination:</b> %s\n<b>Timestamp:</b> %s", html.EscapeString(domain), dest, html.EscapeString(timestamp))
 	}
 	sendTelegramNotification(state, msg)
 }

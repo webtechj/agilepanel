@@ -8,9 +8,160 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
+
+var branchNameRegex = regexp.MustCompile(`^[a-zA-Z0-9._/-]+$`)
+
+const phpMyAdminTempDir = "/var/lib/phpmyadmin/tmp"
+
+const guiServiceUnit = `[Unit]
+Description=AgilePanel Web GUI Daemon
+After=network.target caddy.service mariadb.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/usr/local/bin
+ExecStart=/usr/local/bin/agilepanel-gui
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+`
+
+// setFirewallPort allows or blocks a TCP port in UFW or firewalld.
+func setFirewallPort(port string, allow bool) {
+	if _, err := exec.LookPath("ufw"); err == nil {
+		if allow {
+			fmt.Printf("Tools: Opening port %s in UFW...\n", port)
+			_ = exec.Command("ufw", "allow", port+"/tcp").Run()
+		} else {
+			fmt.Printf("Tools: Removing port %s from UFW...\n", port)
+			_ = exec.Command("ufw", "deny", port+"/tcp").Run()
+			_ = exec.Command("ufw", "delete", "allow", port+"/tcp").Run()
+		}
+	} else if _, err := exec.LookPath("firewall-cmd"); err == nil {
+		if allow {
+			fmt.Printf("Tools: Opening port %s in firewalld...\n", port)
+			_ = exec.Command("firewall-cmd", "--permanent", "--add-port="+port+"/tcp").Run()
+		} else {
+			fmt.Printf("Tools: Removing port %s from firewalld...\n", port)
+			_ = exec.Command("firewall-cmd", "--permanent", "--remove-port="+port+"/tcp").Run()
+		}
+		_ = exec.Command("firewall-cmd", "--reload").Run()
+	}
+}
+
+// writePhpMyAdminConfig writes a clean config.inc.php and provisions a private temp directory.
+func writePhpMyAdminConfig(destDir string, headerNote string) error {
+	secretBytes := make([]byte, 32)
+	if _, err := rand.Read(secretBytes); err != nil {
+		return fmt.Errorf("failed to generate blowfish secret: %w", err)
+	}
+	blowfishSecret := hex.EncodeToString(secretBytes)
+
+	configPath := filepath.Join(destDir, "config.inc.php")
+	configContent := "<?php\n" +
+		"/**\n" +
+		" * AgilePanel - phpMyAdmin Configuration\n" +
+		" * " + headerNote + "\n" +
+		" */\n" +
+		"declare(strict_types=1);\n\n" +
+		"$cfg['blowfish_secret'] = '" + blowfishSecret + "';\n\n" +
+		"$i = 0;\n" +
+		"$i++;\n\n" +
+		"/* Server configuration */\n" +
+		"$cfg['Servers'][$i]['auth_type']       = 'cookie';\n" +
+		"$cfg['Servers'][$i]['host']            = '127.0.0.1';\n" +
+		"$cfg['Servers'][$i]['connect_type']    = 'tcp';\n" +
+		"$cfg['Servers'][$i]['compress']        = false;\n" +
+		"$cfg['Servers'][$i]['AllowNoPassword'] = false;\n\n" +
+		"/* Upload/Save directories */\n" +
+		"$cfg['UploadDir'] = '';\n" +
+		"$cfg['SaveDir']   = '';\n\n" +
+		"/* Private temp directory for phpMyAdmin */\n" +
+		"$cfg['TempDir'] = '" + phpMyAdminTempDir + "/';\n"
+
+	if err := os.WriteFile(configPath, []byte(configContent), 0640); err != nil {
+		return fmt.Errorf("failed to write phpMyAdmin config: %w", err)
+	}
+
+	if err := os.MkdirAll(phpMyAdminTempDir, 0700); err != nil {
+		return fmt.Errorf("failed to create phpMyAdmin temp dir: %w", err)
+	}
+	_ = exec.Command("chown", "-R", "www-data:www-data", phpMyAdminTempDir).Run()
+	_ = exec.Command("chmod", "0700", phpMyAdminTempDir).Run()
+
+	_ = exec.Command("chown", "-R", "www-data:www-data", destDir).Run()
+	_ = exec.Command("chmod", "-R", "0755", destDir).Run()
+	_ = exec.Command("chmod", "0640", configPath).Run()
+	return nil
+}
+
+// resolveGuiDownloadURL returns the validated download URL for the GUI binary.
+func resolveGuiDownloadURL() (string, error) {
+	branch := os.Getenv("AGILEPANEL_UPDATE_BRANCH")
+	if branch != "" {
+		if !branchNameRegex.MatchString(branch) || strings.Contains(branch, "..") {
+			return "", fmt.Errorf("invalid AGILEPANEL_UPDATE_BRANCH value %q", branch)
+		}
+		fmt.Printf("Tools: Using branch override '%s'...\n", branch)
+		return fmt.Sprintf("https://raw.githubusercontent.com/webtechj/agilepanel-gui/%s/agilepanel-gui-linux-amd64", branch), nil
+	}
+	return "https://github.com/webtechj/agilepanel-gui/releases/latest/download/agilepanel-gui-linux-amd64", nil
+}
+
+// ensureGuiService writes the systemd unit file if missing (or when force is true).
+func ensureGuiService(force bool) error {
+	servicePath := "/etc/systemd/system/agilepanel-gui.service"
+	if !force {
+		if _, err := os.Stat(servicePath); err == nil {
+			return nil
+		}
+	}
+	if err := os.WriteFile(servicePath, []byte(guiServiceUnit), 0644); err != nil {
+		return fmt.Errorf("failed to write systemd service file: %w", err)
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
+	_ = exec.Command("systemctl", "enable", "agilepanel-gui").Run()
+	return nil
+}
+
+// downloadGuiBinaryAtomically downloads the GUI binary to a temp file in the target dir before replacing destPath.
+func downloadGuiBinaryAtomically(destPath string) error {
+	guiURL, err := resolveGuiDownloadURL()
+	if err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(destPath), ".agilepanel-gui-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	downloadCmd := exec.Command("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", tmpPath, guiURL)
+	if err := downloadCmd.Run(); err != nil {
+		return fmt.Errorf("failed to download agilepanel-gui binary: %w", err)
+	}
+
+	info, err := os.Stat(tmpPath)
+	if err != nil || info.Size() < 1024*1024 {
+		return fmt.Errorf("downloaded agilepanel-gui binary is truncated or invalid")
+	}
+	if err := os.Chmod(tmpPath, 0755); err != nil {
+		return fmt.Errorf("failed to set execution permission on GUI binary: %w", err)
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("failed to install GUI binary: %w", err)
+	}
+	return nil
+}
 
 // InstallPhpMyAdmin downloads and configures phpMyAdmin in /usr/share/phpmyadmin.
 func InstallPhpMyAdmin() error {
@@ -33,21 +184,29 @@ func InstallPhpMyAdmin() error {
 	}
 
 	fmt.Println("Tools: Downloading phpMyAdmin 5.2.1...")
-	tmpZip := "/tmp/phpmyadmin.zip"
-	downloadCmd := exec.Command("curl", "-L", "-o", tmpZip, "https://files.phpmyadmin.net/phpMyAdmin/5.2.1/phpMyAdmin-5.2.1-all-languages.zip")
+	tmpZipFile, err := os.CreateTemp("", "agilepanel-pma-*.zip")
+	if err != nil {
+		return fmt.Errorf("failed to create temp zip file: %w", err)
+	}
+	tmpZip := tmpZipFile.Name()
+	tmpZipFile.Close()
+	defer os.Remove(tmpZip)
+
+	downloadCmd := exec.Command("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", tmpZip, "https://files.phpmyadmin.net/phpMyAdmin/5.2.1/phpMyAdmin-5.2.1-all-languages.zip")
 	if err := downloadCmd.Run(); err != nil {
 		return fmt.Errorf("failed to download phpMyAdmin zip: %w", err)
 	}
-	defer os.Remove(tmpZip)
 
 	fmt.Println("Tools: Extracting phpMyAdmin...")
-	tmpExtractDir := "/tmp/phpmyadmin_extracted"
-	_ = os.RemoveAll(tmpExtractDir)
-	unzipCmd := exec.Command("unzip", "-q", tmpZip, "-d", tmpExtractDir)
-	if err := unzipCmd.Run(); err != nil {
-		return fmt.Errorf("failed to unzip phpMyAdmin: %w", err)
+	tmpExtractDir, err := os.MkdirTemp("", "agilepanel-pma-extract-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temp extract dir: %w", err)
 	}
 	defer os.RemoveAll(tmpExtractDir)
+
+	if err := SafeExtractZip(tmpZip, tmpExtractDir); err != nil {
+		return fmt.Errorf("failed to safely extract phpMyAdmin: %w", err)
+	}
 
 	// The extracted folder is usually phpMyAdmin-5.2.1-all-languages
 	extractedFolders, err := os.ReadDir(tmpExtractDir)
@@ -67,57 +226,14 @@ func InstallPhpMyAdmin() error {
 		return fmt.Errorf("failed to move phpMyAdmin to destination: %w", err)
 	}
 
-	// Generate a cryptographically secure 32-byte blowfish secret
+	// Write a complete config.inc.php from scratch with a private temp directory
 	fmt.Println("Tools: Generating phpMyAdmin secure config...")
-	secretBytes := make([]byte, 32)
-	_, _ = rand.Read(secretBytes)
-	blowfishSecret := hex.EncodeToString(secretBytes)
-
-	// Write a complete config.inc.php from scratch — avoids brittle regex parsing
-	// of config.sample.inc.php which differs across phpMyAdmin versions.
-	configPath := filepath.Join(destDir, "config.inc.php")
-	configContent := "<?php\n" +
-		"/**\n" +
-		" * AgilePanel - phpMyAdmin Configuration\n" +
-		" * Generated automatically. Do not edit manually.\n" +
-		" */\n" +
-		"declare(strict_types=1);\n\n" +
-		"$cfg['blowfish_secret'] = '" + blowfishSecret + "';\n\n" +
-		"$i = 0;\n" +
-		"$i++;\n\n" +
-		"/* Server configuration */\n" +
-		"$cfg['Servers'][$i]['auth_type']      = 'cookie';\n" +
-		"$cfg['Servers'][$i]['host']           = '127.0.0.1';\n" +
-		"$cfg['Servers'][$i]['connect_type']   = 'tcp';\n" +
-		"$cfg['Servers'][$i]['compress']       = false;\n" +
-		"$cfg['Servers'][$i]['AllowNoPassword'] = false;\n\n" +
-		"/* Upload/Save directories */\n" +
-		"$cfg['UploadDir'] = '';\n" +
-		"$cfg['SaveDir']   = '';\n\n" +
-		"/* Temp directory for phpMyAdmin */\n" +
-		"$cfg['TempDir'] = '/tmp/phpmyadmin_tmp/';\n"
-
-	if err := os.WriteFile(configPath, []byte(configContent), 0640); err != nil {
-		return fmt.Errorf("failed to write phpMyAdmin config: %w", err)
+	if err := writePhpMyAdminConfig(destDir, "Generated automatically. Do not edit manually."); err != nil {
+		return err
 	}
-
-	// Create temp dir for phpMyAdmin sessions
-	_ = os.MkdirAll("/tmp/phpmyadmin_tmp", 0777)
-
-	// Set correct permissions
-	_ = exec.Command("chown", "-R", "www-data:www-data", destDir).Run()
-	_ = exec.Command("chmod", "-R", "0755", destDir).Run()
-	_ = exec.Command("chmod", "0640", configPath).Run()
 
 	// Configure firewall rules for port 8888
-	if _, err := exec.LookPath("ufw"); err == nil {
-		fmt.Println("Tools: Opening port 8888 in UFW...")
-		_ = exec.Command("ufw", "allow", "8888/tcp").Run()
-	} else if _, err := exec.LookPath("firewall-cmd"); err == nil {
-		fmt.Println("Tools: Opening port 8888 in firewalld...")
-		_ = exec.Command("firewall-cmd", "--permanent", "--add-port=8888/tcp").Run()
-		_ = exec.Command("firewall-cmd", "--reload").Run()
-	}
+	setFirewallPort("8888", true)
 
 	fmt.Println("Tools: phpMyAdmin successfully installed and secured.")
 	return nil
@@ -137,44 +253,9 @@ func FixPhpMyAdminConfig() error {
 		return fmt.Errorf("phpMyAdmin is not installed at %s. Run 'ap tool install phpmyadmin' first", destDir)
 	}
 
-	// Generate a fresh blowfish secret
-	secretBytes := make([]byte, 32)
-	_, _ = rand.Read(secretBytes)
-	blowfishSecret := hex.EncodeToString(secretBytes)
-
-	configPath := filepath.Join(destDir, "config.inc.php")
-	configContent := "<?php\n" +
-		"/**\n" +
-		" * AgilePanel - phpMyAdmin Configuration\n" +
-		" * Regenerated automatically by 'ap tool fix-phpmyadmin'.\n" +
-		" */\n" +
-		"declare(strict_types=1);\n\n" +
-		"$cfg['blowfish_secret'] = '" + blowfishSecret + "';\n\n" +
-		"$i = 0;\n" +
-		"$i++;\n\n" +
-		"/* Server configuration */\n" +
-		"$cfg['Servers'][$i]['auth_type']       = 'cookie';\n" +
-		"$cfg['Servers'][$i]['host']            = '127.0.0.1';\n" +
-		"$cfg['Servers'][$i]['connect_type']    = 'tcp';\n" +
-		"$cfg['Servers'][$i]['compress']        = false;\n" +
-		"$cfg['Servers'][$i]['AllowNoPassword'] = false;\n\n" +
-		"/* Upload/Save directories */\n" +
-		"$cfg['UploadDir'] = '';\n" +
-		"$cfg['SaveDir']   = '';\n\n" +
-		"/* Temp directory for phpMyAdmin */\n" +
-		"$cfg['TempDir'] = '/tmp/phpmyadmin_tmp/';\n"
-
-	if err := os.WriteFile(configPath, []byte(configContent), 0640); err != nil {
-		return fmt.Errorf("failed to write phpMyAdmin config: %w", err)
+	if err := writePhpMyAdminConfig(destDir, "Regenerated automatically by 'ap tool fix-phpmyadmin'."); err != nil {
+		return err
 	}
-
-	// Ensure temp directory exists
-	_ = os.MkdirAll("/tmp/phpmyadmin_tmp", 0777)
-
-	// Restore ownership and permissions
-	_ = exec.Command("chown", "-R", "www-data:www-data", destDir).Run()
-	_ = exec.Command("chmod", "-R", "0755", destDir).Run()
-	_ = exec.Command("chmod", "0640", configPath).Run()
 
 	fmt.Println("Tools: phpMyAdmin config.inc.php regenerated successfully.")
 	return nil
@@ -193,74 +274,27 @@ func InstallGui() error {
 	fmt.Println("Tools: Ensuring system zip and unzip utility packages are installed...")
 	_ = exec.Command("apt-get", "install", "-y", "zip", "unzip").Run()
 
-	// Stop service if running and remove old binary to prevent "Text file busy" (exit status 23)
+	// Stop service if running before atomic binary replacement
 	fmt.Println("Tools: Stopping existing agilepanel-gui daemon...")
 	_ = exec.Command("systemctl", "stop", "agilepanel-gui").Run()
-	_ = os.Remove(destPath)
 
 	fmt.Println("Tools: Downloading AgilePanel GUI companion binary...")
-	branch := os.Getenv("AGILEPANEL_UPDATE_BRANCH")
-	var guiURL string
-	if branch != "" {
-		guiURL = fmt.Sprintf("https://raw.githubusercontent.com/webtechj/agilepanel-gui/%s/agilepanel-gui-linux-amd64", branch)
-		fmt.Printf("Tools: Using branch override '%s'...\n", branch)
-	} else {
-		guiURL = "https://github.com/webtechj/agilepanel-gui/releases/latest/download/agilepanel-gui-linux-amd64"
-	}
-	downloadCmd := exec.Command("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", destPath, guiURL)
-	if err := downloadCmd.Run(); err != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("failed to download agilepanel-gui binary: %w", err)
-	}
-
-	info, err := os.Stat(destPath)
-	if err != nil || info.Size() < 1024*1024 {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("downloaded agilepanel-gui binary is truncated or invalid")
-	}
-
-	fmt.Println("Tools: Setting executable permissions on GUI binary...")
-	if err := exec.Command("chmod", "+x", destPath).Run(); err != nil {
-		return fmt.Errorf("failed to set execution permission on GUI binary: %w", err)
+	if err := downloadGuiBinaryAtomically(destPath); err != nil {
+		return err
 	}
 
 	fmt.Println("Tools: Configuring systemd service 'agilepanel-gui.service'...")
-	serviceContent := `[Unit]
-Description=AgilePanel Web GUI Daemon
-After=network.target caddy.service mariadb.service
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/usr/local/bin
-ExecStart=/usr/local/bin/agilepanel-gui
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-`
-	servicePath := "/etc/systemd/system/agilepanel-gui.service"
-	if err := os.WriteFile(servicePath, []byte(serviceContent), 0644); err != nil {
-		return fmt.Errorf("failed to write systemd service file: %w", err)
+	if err := ensureGuiService(true); err != nil {
+		return err
 	}
 
 	fmt.Println("Tools: Enabling and starting agilepanel-gui service...")
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	_ = exec.Command("systemctl", "enable", "agilepanel-gui").Run()
 	if err := exec.Command("systemctl", "restart", "agilepanel-gui").Run(); err != nil {
 		return fmt.Errorf("failed to start agilepanel-gui service: %w", err)
 	}
 
 	// Configure firewall rules for port 8889
-	if _, err := exec.LookPath("ufw"); err == nil {
-		fmt.Println("Tools: Opening port 8889 in UFW...")
-		_ = exec.Command("ufw", "allow", "8889/tcp").Run()
-	} else if _, err := exec.LookPath("firewall-cmd"); err == nil {
-		fmt.Println("Tools: Opening port 8889 in firewalld...")
-		_ = exec.Command("firewall-cmd", "--permanent", "--add-port=8889/tcp").Run()
-		_ = exec.Command("firewall-cmd", "--reload").Run()
-	}
+	setFirewallPort("8889", true)
 
 	fmt.Println("Tools: AgilePanel Web GUI successfully installed and started.")
 	return nil
@@ -280,15 +314,7 @@ func DisableGui() error {
 	_ = exec.Command("systemctl", "disable", "agilepanel-gui").Run()
 
 	// Block/remove firewall rules for port 8889
-	if _, err := exec.LookPath("ufw"); err == nil {
-		fmt.Println("Tools: Removing port 8889 from UFW...")
-		_ = exec.Command("ufw", "deny", "8889/tcp").Run()
-		_ = exec.Command("ufw", "delete", "allow", "8889/tcp").Run()
-	} else if _, err := exec.LookPath("firewall-cmd"); err == nil {
-		fmt.Println("Tools: Removing port 8889 from firewalld...")
-		_ = exec.Command("firewall-cmd", "--permanent", "--remove-port=8889/tcp").Run()
-		_ = exec.Command("firewall-cmd", "--reload").Run()
-	}
+	setFirewallPort("8889", false)
 
 	fmt.Println("Tools: AgilePanel Web GUI successfully disabled.")
 	return nil
@@ -309,28 +335,8 @@ func EnableGui() error {
 	}
 
 	// Ensure systemd service is configured
-	servicePath := "/etc/systemd/system/agilepanel-gui.service"
-	if _, err := os.Stat(servicePath); os.IsNotExist(err) {
-		fmt.Println("Tools: Re-configuring systemd service 'agilepanel-gui.service'...")
-		serviceContent := `[Unit]
-Description=AgilePanel Web GUI Daemon
-After=network.target caddy.service mariadb.service
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/usr/local/bin
-ExecStart=/usr/local/bin/agilepanel-gui
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-`
-		if err := os.WriteFile(servicePath, []byte(serviceContent), 0644); err != nil {
-			return fmt.Errorf("failed to write systemd service file: %w", err)
-		}
-		_ = exec.Command("systemctl", "daemon-reload").Run()
+	if err := ensureGuiService(false); err != nil {
+		return err
 	}
 
 	fmt.Println("Tools: Enabling agilepanel-gui service...")
@@ -342,14 +348,7 @@ WantedBy=multi-user.target
 	}
 
 	// Configure firewall rules for port 8889
-	if _, err := exec.LookPath("ufw"); err == nil {
-		fmt.Println("Tools: Opening port 8889 in UFW...")
-		_ = exec.Command("ufw", "allow", "8889/tcp").Run()
-	} else if _, err := exec.LookPath("firewall-cmd"); err == nil {
-		fmt.Println("Tools: Opening port 8889 in firewalld...")
-		_ = exec.Command("firewall-cmd", "--permanent", "--add-port=8889/tcp").Run()
-		_ = exec.Command("firewall-cmd", "--reload").Run()
-	}
+	setFirewallPort("8889", true)
 
 	fmt.Println("Tools: AgilePanel Web GUI successfully enabled.")
 	return nil
@@ -369,61 +368,18 @@ func UpdateGui() error {
 		return fmt.Errorf("AgilePanel Web GUI is not installed. Run 'ap install gui' first")
 	}
 
-	// Stop service if running and remove old binary to prevent "Text file busy"
+	// Stop service if running before atomic binary replacement
 	fmt.Println("Tools: Stopping existing agilepanel-gui daemon...")
 	_ = exec.Command("systemctl", "stop", "agilepanel-gui").Run()
 
-	_ = os.Remove(destPath)
-
 	fmt.Println("Tools: Downloading latest AgilePanel GUI companion binary from GitHub...")
-	branch := os.Getenv("AGILEPANEL_UPDATE_BRANCH")
-	var guiURL string
-	if branch != "" {
-		guiURL = fmt.Sprintf("https://raw.githubusercontent.com/webtechj/agilepanel-gui/%s/agilepanel-gui-linux-amd64", branch)
-		fmt.Printf("Tools: Using branch override '%s'...\n", branch)
-	} else {
-		guiURL = "https://github.com/webtechj/agilepanel-gui/releases/latest/download/agilepanel-gui-linux-amd64"
-	}
-	downloadCmd := exec.Command("curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "-o", destPath, guiURL)
-	if err := downloadCmd.Run(); err != nil {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("failed to download agilepanel-gui binary: %w", err)
-	}
-
-	info, err := os.Stat(destPath)
-	if err != nil || info.Size() < 1024*1024 {
-		_ = os.Remove(destPath)
-		return fmt.Errorf("downloaded agilepanel-gui binary is truncated or invalid")
-	}
-
-	fmt.Println("Tools: Setting executable permissions on GUI binary...")
-	if err := exec.Command("chmod", "+x", destPath).Run(); err != nil {
-		return fmt.Errorf("failed to set execution permission on GUI binary: %w", err)
+	if err := downloadGuiBinaryAtomically(destPath); err != nil {
+		return err
 	}
 
 	// Re-create service file if it doesn't exist (safety fallback)
-	servicePath := "/etc/systemd/system/agilepanel-gui.service"
-	if _, err := os.Stat(servicePath); os.IsNotExist(err) {
-		serviceContent := `[Unit]
-Description=AgilePanel Web GUI Daemon
-After=network.target caddy.service mariadb.service
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/usr/local/bin
-ExecStart=/usr/local/bin/agilepanel-gui
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-`
-		if err := os.WriteFile(servicePath, []byte(serviceContent), 0644); err != nil {
-			return fmt.Errorf("failed to write systemd service file: %w", err)
-		}
-		_ = exec.Command("systemctl", "daemon-reload").Run()
-		_ = exec.Command("systemctl", "enable", "agilepanel-gui").Run()
+	if err := ensureGuiService(false); err != nil {
+		return err
 	}
 
 	fmt.Println("Tools: Starting updated agilepanel-gui service...")
